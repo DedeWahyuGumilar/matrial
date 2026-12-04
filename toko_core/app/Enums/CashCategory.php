@@ -1,0 +1,15 @@
+<?php
+
+namespace App\Enums;
+
+enum CashCategory: string
+{
+    case SALES_CASH = 'SALES_CASH';
+    case AR_PAYMENT = 'AR_PAYMENT';
+    case SUPPLIER_PAYMENT = 'SUPPLIER_PAYMENT';
+    case UNLOADING_EXPENSE = 'UNLOADING_EXPENSE';
+    case CONTRACTOR_PAYOUT = 'CONTRACTOR_PAYOUT';
+    case SALES_REFUND = 'SALES_REFUND';
+    case OPERATIONAL_EXPENSE = 'OPERATIONAL_EXPENSE';
+    case OWNER_DRAW_INJECT = 'OWNER_DRAW_INJECT';
+}

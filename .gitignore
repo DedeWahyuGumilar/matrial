@@ -1,0 +1,14 @@
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
+
+# Public HTML dynamic links / Vite dev marker (keep public_html/build tracked for direct cPanel deploy)
+/public_html/storage
+/public_html/hot
+
+# Local SQLite fallback artifacts
+/toko_core/database/*.sqlite
+/toko_core/database/*.sqlite-journal

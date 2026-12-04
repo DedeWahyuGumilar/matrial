@@ -1,0 +1,62 @@
+# ROLE & OBJECTIVE
+Act as a Senior Full-Stack Laravel Architect. Build a Multi-Branch Building Material Store (Toko Bangunan) POS, Inventory, Project Credit (Kasbon), and Cash Flow Management web application optimized for shared/cloud hosting on **cPanel**.
+
+# TECH STACK & CPANEL ARCHITECTURE
+- **Backend:** Laravel 11+ (PHP 8.2+), MySQL 8.0+ / MariaDB 10.4+ (`InnoDB`, `utf8mb4_unicode_ci`).
+- **Frontend:** Inertia.js + Vue 3 (Composition API) + Tailwind CSS.
+- **cPanel Directory Separation:** Design the app assuming core Laravel files reside outside `public_html` (e.g., `/home/user/toko_core`) while `public_html` only serves public assets (`build/`, `storage/` symlink, `index.php`).
+- **Background Jobs:** Use `QUEUE_CONNECTION=database` triggered via cPanel Cron Job (`schedule:run` with `queue:work --stop-when-empty`).
+
+# DATABASE SCHEMA & DOMAIN RULES (STRICT COMPLIANCE)
+Follow the 35-table relational structure (see `@schema.sql` if attached) and enforce these 7 core business automations inside dedicated Service classes:
+
+1. **Multi-Branch & Isolated Cash Flow (`branches`, `user_branches`, `financial_accounts`, `cashier_shifts`, `cash_transactions`)**
+   - 1 Owner manages 2+ branches. Master `products`, `units`, `categories`, `customers`, and `suppliers` are global.
+   - `warehouses` (`STOREFRONT` vs `WAREHOUSE`), `financial_accounts` (`CASH_DRAWER`, `SAFE`, `BANK`), `sales_invoices`, `delivery_orders`, and `cash_transactions` are strictly isolated per `branch_id`.
+   - Enforce `BelongsToBranch` global scope based on session `active_branch_id`. `OWNER` role has a branch switcher and consolidated multi-branch reports.
+   - Cashiers must open/close a `cashier_shifts` record (`opening_cash`, `expected_closing_cash`, `actual_closing_cash`, `difference_amount`).
+
+2. **Role-Based Access Control (`users.role`)**
+   - `OWNER`: Full access across branches, views `weighted_avg_cost` (HPP) & net profit, approves credit-limit overrides or below-margin sales via `pin_code_hash`, voids invoices.
+   - `KASIR`: Locked to assigned branch, operates POS, shift management, partial deliveries, and operational cash-outs from drawer. Cannot view HPP or void completed invoices.
+   - `ADMIN_GUDANG` & `SUPIR`: Stock transfers, receiving, off-cut management, and delivery orders.
+
+3. **Multi-UoM & Off-Cut Tracking (`products`, `product_uoms`, `inventory_stocks`, `product_offcuts`)**
+   - Store all stock quantities and conversion rates in `DECIMAL(15,4)` normalized to `base_unit_id` (e.g., `keping`, `cm`, `gram`).
+   - `inventory_stocks` tracks `base_qty` (physical), `reserved_base_qty` (paid/ordered but undelivered), and generated `available_base_qty` (`base_qty - reserved_base_qty`).
+   - **Off-Cut Automation (`is_cuttable = 1`):** When selling cuttable items (PVC pipes, cables, zinc sheets) by length, query `product_offcuts` (`status = 'AVAILABLE'`, `ORDER BY length_base ASC`) first. If no piece fits, deduct 1 full standard length (`standard_length_base`) from `inventory_stocks` and insert the remaining length into `product_offcuts` (if `>= min_usable_offcut_base`).
+
+4. **Tiered Pricing, Margin Guard & Contractor Up-Price (`product_prices`, `sales_invoices`, `sales_invoice_items`, `contractor_markup_payouts`)**
+   - Auto-apply prices based on `customers.tier` (`RETAIL`, `TUKANG`, `KONTRAKTOR`) and optional `branch_id` override. Trigger Margin Guard warning/PIN approval if price drops below `weighted_avg_cost * (1 + min_margin_pct/100)`.
+   - **Contractor Up-Price (Selisih Nota Pemborong):** Support `contractor_id` on `sales_invoices`. Each item stores `store_unit_price` (e.g., Rp500), `contractor_markup_unit` (e.g., Rp200), and `printed_unit_price` (Rp700). Thermal receipt prints `printed_unit_price` (Rp700). Store revenue only counts `store_subtotal` (Rp500), while `contractor_markup_total` (Rp200) credits `customers.markup_payable_balance` ONLY when invoice `payment_status = 'PAID'`. Payouts are recorded in `contractor_markup_payouts` and logged in `cash_transactions`.
+
+5. **Partial Delivery / Barang Titip & Project Credit / Kasbon (`delivery_orders`, `sales_payments`, `ar_payments`, `ar_payment_allocations`, `sales_returns`)**
+   - Support `HOLD` (draft cart), `COMPLETED`, and `VOID` invoice statuses, plus split payments (`sales_payments`: `CASH`, `TRANSFER`, `QRIS`, `DEPOSIT_USE`).
+   - If customer pays upfront for gradual delivery ("Barang Titip"), set `delivery_status = 'PENDING'`, increment `inventory_stocks.reserved_base_qty`, and issue partial `delivery_orders` (Surat Jalan) later—each deducting both `base_qty` and `reserved_base_qty`.
+   - Enforce `customers.credit_limit` on unpaid/partial invoices. Support lump-sum AR payments split across multiple invoices via `ar_payment_allocations`.
+   - `sales_returns`: If `condition = 'GOOD'`, restore `inventory_stocks.base_qty` (or release `reserved_base_qty` if undelivered), deduct `current_ar_balance` (`DEDUCT_AR`), and proportionally deduct contractor up-price markup.
+
+6. **Supplier Receiving & Weighted Average HPP (`purchase_orders`, `purchase_receipts`, `purchase_receipt_items`, `supplier_payments`)**
+   - Support `pricing_status` (`UNPRICED` when delivery note arrives before price invoice vs `PRICED`).
+   - Track `paid_qty`, `bonus_qty` (free supplier bonus items), and `rejected_qty`.
+   - Recalculate `products.weighted_avg_cost` automatically on priced receipt: `((old_total_qty * old_wac) + receipt_subtotal) / (old_total_qty + total_base_qty_in)`.
+   - Log `unloading_cost` (upah kuli bongkar) directly into `cash_transactions`.
+
+7. **Thermal Receipt Printing (`58mm` & `80mm`)**
+   - Build a dedicated Thermal Receipt formatter component supporting `branches.thermal_paper_width` (`58` = 32 chars/line, `80` = 48 chars/line).
+   - Print `daily_queue_no`, `printed_unit_price`, previous/current AR balance summary for credit customers, and automatically print `*** COPY / CETAK ULANG ***` header whenever `print_count > 1`.
+   - Support both browser print (`@page` CSS for Chrome `--kiosk-printing`) and RawBT Android deep-link (`rawbt:base64,...` ESC/POS encoding).
+
+# ENGINEERING STANDARDS
+- Wrap all state-mutating operations inside `DB::transaction()` using `lockForUpdate()` on `inventory_stocks`, `product_offcuts`, `financial_accounts`, and `customers` to prevent race conditions.
+- Keep Controllers thin; encapsulate business logic in `app/Services/` (`PosTransactionService`, `OffcutAllocationService`, `DeliveryOrderService`, `PurchaseReceiptService`, `CashLedgerService`, `SalesReturnService`).
+- Write append-only audit trails in `stock_movements` and `cash_transactions` for every stock or cash mutation.
+
+# EXECUTION PLAN (BUILD STEP-BY-STEP)
+Do not generate everything at once. Execute in sequential phases and wait for my confirmation after each phase:
+- **Phase 1:** Generate Laravel Migrations matching the 35-table schema, Eloquent Models with relationships & `BelongsToBranch` trait, and realistic Indonesian Building Material Seeders (2 branches, accounts, products: cement, bricks, ceramics, cuttable PVC pipes, nails by weight, and tiered prices).
+- **Phase 2:** Implement the core `app/Services/` classes with full ACID transaction locking, unit conversion, off-cut allocation, up-price splitting, and weighted average cost calculation.
+- **Phase 3:** Build the Inertia + Vue 3 POS Interface (fast `short_code` search, UoM switcher, contractor up-price toggle, split payment modal, hold cart) and the 58mm/80mm Thermal Receipt generator.
+- **Phase 4:** Build Partial Delivery (Surat Jalan), Kasbon AR Management, Supplier Receiving, Shift Close, and Owner Multi-Branch Profit/Cash Flow Dashboards.
+
+Start with **Phase 1** now.

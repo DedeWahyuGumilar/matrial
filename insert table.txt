@@ -1,0 +1,622 @@
+SET SQL_MODE = "NO_AUTO_VALUE_ON_ZERO";
+SET time_zone = "+07:00";
+SET FOREIGN_KEY_CHECKS = 0;
+
+-- ============================================================================
+-- 1. MULTI-TOKO (CABANG), PENGGUNA, & HAK AKSES
+-- ============================================================================
+
+CREATE TABLE branches (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    code VARCHAR(20) NOT NULL UNIQUE,                    -- Contoh: TOKO-01, TOKO-02
+    name VARCHAR(100) NOT NULL,
+    receipt_header_name VARCHAR(100) NOT NULL,           -- Nama kop di struk thermal
+    receipt_address TEXT NOT NULL,                       -- Alamat toko di kop nota & surat jalan
+    receipt_phone VARCHAR(30) NULL,                      -- Nomor WA/Telp cabang
+    receipt_footer_text TEXT NULL,                       -- Catatan bawah struk (syarat retur, dll.)
+    thermal_paper_width TINYINT UNSIGNED NOT NULL DEFAULT 58 CHECK (thermal_paper_width IN (58, 80)),
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE users (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    full_name VARCHAR(100) NOT NULL,
+    username VARCHAR(50) NOT NULL UNIQUE,
+    password_hash VARCHAR(255) NOT NULL,
+    pin_code_hash VARCHAR(255) NULL,                     -- PIN khusus Owner untuk otorisasi kasbon/harga rugi
+    role ENUM('OWNER', 'ADMIN_GUDANG', 'KASIR', 'SUPIR') NOT NULL DEFAULT 'KASIR',
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE user_branches (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    user_id BIGINT UNSIGNED NOT NULL,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    is_default TINYINT(1) NOT NULL DEFAULT 1,
+    UNIQUE KEY uq_user_branch (user_id, branch_id),
+    CONSTRAINT fk_ub_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT fk_ub_branch FOREIGN KEY (branch_id) REFERENCES branches(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ============================================================================
+-- 2. KATEGORI, SATUAN, GUDANG PER CABANG, & AKUN KEUANGAN
+-- ============================================================================
+
+CREATE TABLE categories (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    parent_id BIGINT UNSIGNED NULL,
+    name VARCHAR(100) NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_cat_parent FOREIGN KEY (parent_id) REFERENCES categories(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE units (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    code VARCHAR(20) NOT NULL UNIQUE,                    -- PCS, KEPING, DUS, BTG, CM, GRAM, KG, SAK, PETI
+    name VARCHAR(50) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE warehouses (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    code VARCHAR(20) NOT NULL UNIQUE,                    -- Contoh: T1-ETALASE, T1-GDG, T2-ETALASE
+    name VARCHAR(100) NOT NULL,
+    type ENUM('STOREFRONT', 'WAREHOUSE') NOT NULL DEFAULT 'WAREHOUSE',
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    CONSTRAINT fk_wh_branch FOREIGN KEY (branch_id) REFERENCES branches(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE financial_accounts (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    name VARCHAR(100) NOT NULL,                          -- Laci Kasir A, Brankas Toko A, BCA Cabang A
+    account_type ENUM('CASH_DRAWER', 'SAFE', 'BANK') NOT NULL DEFAULT 'CASH_DRAWER',
+    account_number VARCHAR(50) NULL,
+    current_balance DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    CONSTRAINT fk_fa_branch FOREIGN KEY (branch_id) REFERENCES branches(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE cashier_shifts (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    user_id BIGINT UNSIGNED NOT NULL,
+    financial_account_id BIGINT UNSIGNED NOT NULL,       -- Laci kasir yang dipakai shift ini
+    opened_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    closed_at DATETIME NULL,
+    opening_cash DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    expected_closing_cash DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    actual_closing_cash DECIMAL(15,2) NULL,
+    difference_amount DECIMAL(15,2) NULL,                -- Selisih fisik uang laci vs sistem
+    status ENUM('OPEN', 'CLOSED') NOT NULL DEFAULT 'OPEN',
+    notes TEXT NULL,
+    CONSTRAINT fk_cs_branch FOREIGN KEY (branch_id) REFERENCES branches(id),
+    CONSTRAINT fk_cs_user FOREIGN KEY (user_id) REFERENCES users(id),
+    CONSTRAINT fk_cs_account FOREIGN KEY (financial_account_id) REFERENCES financial_accounts(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ============================================================================
+-- 3. MASTER PRODUK, MULTI-SATUAN (UoM), & HARGA BERTINGKAT
+-- ============================================================================
+
+CREATE TABLE products (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    category_id BIGINT UNSIGNED NULL,
+    sku VARCHAR(50) NULL UNIQUE,                         -- Barcode pabrik (opsional untuk barang curah/baut)
+    short_code VARCHAR(20) NOT NULL UNIQUE,              -- Kode singkat pencarian kasir (ELB-12, PVC-4)
+    name VARCHAR(150) NOT NULL,
+    image_url TEXT NULL,
+    base_unit_id BIGINT UNSIGNED NOT NULL,               -- Satuan terkecil pencatatan stok (keping, cm, gram)
+    
+    -- Konfigurasi barang potongan (pipa, kabel, seng, selang)
+    is_cuttable TINYINT(1) NOT NULL DEFAULT 0,
+    standard_length_base DECIMAL(15,4) NULL,             -- Panjang 1 batang/roll utuh dalam base_unit
+    min_usable_offcut_base DECIMAL(15,4) NULL,           -- Batas minimal sisa potongan layak jual
+    
+    -- Kontrol stok & HPP
+    min_stock_alert_base DECIMAL(15,4) NOT NULL DEFAULT 0.0000,
+    weighted_avg_cost DECIMAL(15,2) NOT NULL DEFAULT 0.00, -- HPP rata-rata per 1 base_unit
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_prod_search (short_code, sku, name),
+    CONSTRAINT fk_prod_cat FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE SET NULL,
+    CONSTRAINT fk_prod_base_unit FOREIGN KEY (base_unit_id) REFERENCES units(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE product_uoms (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    product_id BIGINT UNSIGNED NOT NULL,
+    unit_id BIGINT UNSIGNED NOT NULL,
+    conversion_rate DECIMAL(15,4) NOT NULL CHECK (conversion_rate > 0), -- Pengali ke base_unit
+    is_base_unit TINYINT(1) NOT NULL DEFAULT 0,
+    is_default_sell TINYINT(1) NOT NULL DEFAULT 0,
+    is_default_purchase TINYINT(1) NOT NULL DEFAULT 0,
+    UNIQUE KEY uq_prod_unit (product_id, unit_id),
+    CONSTRAINT fk_pu_product FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+    CONSTRAINT fk_pu_unit FOREIGN KEY (unit_id) REFERENCES units(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE product_prices (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    product_uom_id BIGINT UNSIGNED NOT NULL,
+    branch_id BIGINT UNSIGNED NULL,                      -- NULL = harga berlaku global di semua toko
+    customer_tier ENUM('RETAIL', 'TUKANG', 'KONTRAKTOR') NOT NULL,
+    sell_price DECIMAL(15,2) NOT NULL CHECK (sell_price >= 0),
+    min_margin_pct DECIMAL(5,2) NOT NULL DEFAULT 5.00,   -- Batas margin minimal untuk Margin Guard
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_pp_lookup (product_uom_id, customer_tier, branch_id),
+    CONSTRAINT fk_pp_uom FOREIGN KEY (product_uom_id) REFERENCES product_uoms(id) ON DELETE CASCADE,
+    CONSTRAINT fk_pp_branch FOREIGN KEY (branch_id) REFERENCES branches(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ============================================================================
+-- 4. STOK MULTI-GUDANG, BARANG POTONGAN, & MUTASI LEDGER
+-- ============================================================================
+
+CREATE TABLE inventory_stocks (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    product_id BIGINT UNSIGNED NOT NULL,
+    warehouse_id BIGINT UNSIGNED NOT NULL,
+    base_qty DECIMAL(15,4) NOT NULL DEFAULT 0.0000 CHECK (base_qty >= 0),          -- Fisik di gudang
+    reserved_base_qty DECIMAL(15,4) NOT NULL DEFAULT 0.0000 CHECK (reserved_base_qty >= 0), -- Barang titip
+    available_base_qty DECIMAL(15,4) GENERATED ALWAYS AS (base_qty - reserved_base_qty) STORED,
+    min_warehouse_qty_base DECIMAL(15,4) NOT NULL DEFAULT 0.0000,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_stock_prod_wh (product_id, warehouse_id),
+    CONSTRAINT fk_is_product FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+    CONSTRAINT fk_is_warehouse FOREIGN KEY (warehouse_id) REFERENCES warehouses(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE product_offcuts (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    product_id BIGINT UNSIGNED NOT NULL,
+    warehouse_id BIGINT UNSIGNED NOT NULL,
+    length_base DECIMAL(15,4) NOT NULL CHECK (length_base > 0),
+    status ENUM('AVAILABLE', 'RESERVED', 'SOLD', 'SCRAPPED') NOT NULL DEFAULT 'AVAILABLE',
+    source_reference VARCHAR(50) NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_offcut_lookup (product_id, warehouse_id, status, length_base),
+    CONSTRAINT fk_poff_product FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+    CONSTRAINT fk_poff_warehouse FOREIGN KEY (warehouse_id) REFERENCES warehouses(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE stock_transfers (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    transfer_number VARCHAR(50) NOT NULL UNIQUE,
+    from_warehouse_id BIGINT UNSIGNED NOT NULL,          -- Bisa antar gudang 1 toko atau antar cabang
+    to_warehouse_id BIGINT UNSIGNED NOT NULL,
+    status ENUM('DRAFT', 'COMPLETED', 'CANCELLED') NOT NULL DEFAULT 'DRAFT',
+    notes TEXT NULL,
+    created_by BIGINT UNSIGNED NOT NULL,
+    completed_at DATETIME NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK (from_warehouse_id <> to_warehouse_id),
+    CONSTRAINT fk_st_from_wh FOREIGN KEY (from_warehouse_id) REFERENCES warehouses(id),
+    CONSTRAINT fk_st_to_wh FOREIGN KEY (to_warehouse_id) REFERENCES warehouses(id),
+    CONSTRAINT fk_st_user FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE stock_transfer_items (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    stock_transfer_id BIGINT UNSIGNED NOT NULL,
+    product_id BIGINT UNSIGNED NOT NULL,
+    product_uom_id BIGINT UNSIGNED NOT NULL,
+    qty DECIMAL(15,4) NOT NULL CHECK (qty > 0),
+    base_qty DECIMAL(15,4) NOT NULL CHECK (base_qty > 0),
+    CONSTRAINT fk_sti_transfer FOREIGN KEY (stock_transfer_id) REFERENCES stock_transfers(id) ON DELETE CASCADE,
+    CONSTRAINT fk_sti_product FOREIGN KEY (product_id) REFERENCES products(id),
+    CONSTRAINT fk_sti_uom FOREIGN KEY (product_uom_id) REFERENCES product_uoms(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE stock_movements (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    product_id BIGINT UNSIGNED NOT NULL,
+    warehouse_id BIGINT UNSIGNED NOT NULL,
+    movement_type ENUM('IN_PURCHASE', 'OUT_DELIVERY', 'IN_RETURN', 'TRANSFER_OUT', 'TRANSFER_IN', 'ADJUSTMENT', 'OFFCUT_CONVERSION') NOT NULL,
+    reference_type VARCHAR(50) NOT NULL,                 -- 'purchase_receipts', 'delivery_orders', 'sales_returns', dll.
+    reference_id BIGINT UNSIGNED NOT NULL,
+    base_qty_delta DECIMAL(15,4) NOT NULL,               -- (+) masuk, (-) keluar
+    balance_after DECIMAL(15,4) NOT NULL,
+    notes TEXT NULL,
+    created_by BIGINT UNSIGNED NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_sm_prod_wh (product_id, warehouse_id, created_at),
+    CONSTRAINT fk_sm_product FOREIGN KEY (product_id) REFERENCES products(id),
+    CONSTRAINT fk_sm_warehouse FOREIGN KEY (warehouse_id) REFERENCES warehouses(id),
+    CONSTRAINT fk_sm_user FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ============================================================================
+-- 5. PEMBELIAN SUPPLIER, BARANG BONUS, & UTANG SUPPLIER PER CABANG
+-- ============================================================================
+
+CREATE TABLE suppliers (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    code VARCHAR(20) NOT NULL UNIQUE,
+    name VARCHAR(150) NOT NULL,
+    phone VARCHAR(30) NULL,
+    address TEXT NULL,
+    default_payment_terms_days INT NOT NULL DEFAULT 0,   -- 0 = COD, 14, 30 hari
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE purchase_orders (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    po_number VARCHAR(50) NOT NULL UNIQUE,
+    supplier_id BIGINT UNSIGNED NOT NULL,
+    order_date DATE NOT NULL,
+    status ENUM('DRAFT', 'SENT', 'PARTIAL_RECEIVED', 'COMPLETED', 'CANCELLED') NOT NULL DEFAULT 'DRAFT',
+    notes TEXT NULL,
+    created_by BIGINT UNSIGNED NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_po_branch FOREIGN KEY (branch_id) REFERENCES branches(id),
+    CONSTRAINT fk_po_supplier FOREIGN KEY (supplier_id) REFERENCES suppliers(id),
+    CONSTRAINT fk_po_user FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE purchase_order_items (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    purchase_order_id BIGINT UNSIGNED NOT NULL,
+    product_id BIGINT UNSIGNED NOT NULL,
+    product_uom_id BIGINT UNSIGNED NOT NULL,
+    ordered_qty DECIMAL(15,4) NOT NULL CHECK (ordered_qty > 0),
+    estimated_unit_cost DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    CONSTRAINT fk_poi_po FOREIGN KEY (purchase_order_id) REFERENCES purchase_orders(id) ON DELETE CASCADE,
+    CONSTRAINT fk_poi_product FOREIGN KEY (product_id) REFERENCES products(id),
+    CONSTRAINT fk_poi_uom FOREIGN KEY (product_uom_id) REFERENCES product_uoms(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE purchase_receipts (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    receipt_number VARCHAR(50) NOT NULL UNIQUE,
+    supplier_invoice_number VARCHAR(50) NULL,
+    purchase_order_id BIGINT UNSIGNED NULL,
+    supplier_id BIGINT UNSIGNED NOT NULL,
+    warehouse_id BIGINT UNSIGNED NOT NULL,               -- Gudang tujuan penerimaan
+    receipt_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    due_date DATE NULL,
+    pricing_status ENUM('UNPRICED', 'PRICED') NOT NULL DEFAULT 'PRICED', -- Barang datang duluan vs nota harga menyusul
+    unloading_cost DECIMAL(15,2) NOT NULL DEFAULT 0.00,  -- Upah kuli bongkar truk
+    unloading_account_id BIGINT UNSIGNED NULL,           -- Akun kas cabang pembayar kuli bongkar
+    total_amount DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    paid_amount DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    payment_status ENUM('UNPAID', 'PARTIAL', 'PAID') NOT NULL DEFAULT 'UNPAID',
+    notes TEXT NULL,
+    created_by BIGINT UNSIGNED NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_pr_branch FOREIGN KEY (branch_id) REFERENCES branches(id),
+    CONSTRAINT fk_pr_po FOREIGN KEY (purchase_order_id) REFERENCES purchase_orders(id) ON DELETE SET NULL,
+    CONSTRAINT fk_pr_supplier FOREIGN KEY (supplier_id) REFERENCES suppliers(id),
+    CONSTRAINT fk_pr_warehouse FOREIGN KEY (warehouse_id) REFERENCES warehouses(id),
+    CONSTRAINT fk_pr_unload_acc FOREIGN KEY (unloading_account_id) REFERENCES financial_accounts(id),
+    CONSTRAINT fk_pr_user FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE purchase_receipt_items (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    purchase_receipt_id BIGINT UNSIGNED NOT NULL,
+    product_id BIGINT UNSIGNED NOT NULL,
+    product_uom_id BIGINT UNSIGNED NOT NULL,
+    paid_qty DECIMAL(15,4) NOT NULL DEFAULT 0.0000 CHECK (paid_qty >= 0),     -- Kuantitas berbayar
+    bonus_qty DECIMAL(15,4) NOT NULL DEFAULT 0.0000 CHECK (bonus_qty >= 0),   -- Bonus gratis supplier
+    rejected_qty DECIMAL(15,4) NOT NULL DEFAULT 0.0000 CHECK (rejected_qty >= 0), -- Ditolak/sobek saat bongkar
+    conversion_rate DECIMAL(15,4) NOT NULL,
+    total_base_qty_in DECIMAL(15,4) NOT NULL,            -- (paid_qty + bonus_qty) * conversion_rate
+    unit_cost DECIMAL(15,2) NOT NULL DEFAULT 0.00 CHECK (unit_cost >= 0),
+    subtotal DECIMAL(15,2) NOT NULL DEFAULT 0.00,        -- paid_qty * unit_cost
+    CONSTRAINT fk_pri_receipt FOREIGN KEY (purchase_receipt_id) REFERENCES purchase_receipts(id) ON DELETE CASCADE,
+    CONSTRAINT fk_pri_product FOREIGN KEY (product_id) REFERENCES products(id),
+    CONSTRAINT fk_pri_uom FOREIGN KEY (product_uom_id) REFERENCES product_uoms(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE supplier_payments (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    payment_number VARCHAR(50) NOT NULL UNIQUE,
+    supplier_id BIGINT UNSIGNED NOT NULL,
+    financial_account_id BIGINT UNSIGNED NOT NULL,
+    payment_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    amount DECIMAL(15,2) NOT NULL CHECK (amount > 0),
+    payment_method ENUM('CASH', 'TRANSFER', 'GIRO') NOT NULL DEFAULT 'TRANSFER',
+    reference_no VARCHAR(100) NULL,
+    notes TEXT NULL,
+    created_by BIGINT UNSIGNED NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_sp_branch FOREIGN KEY (branch_id) REFERENCES branches(id),
+    CONSTRAINT fk_sp_supplier FOREIGN KEY (supplier_id) REFERENCES suppliers(id),
+    CONSTRAINT fk_sp_account FOREIGN KEY (financial_account_id) REFERENCES financial_accounts(id),
+    CONSTRAINT fk_sp_user FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE supplier_payment_allocations (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    supplier_payment_id BIGINT UNSIGNED NOT NULL,
+    purchase_receipt_id BIGINT UNSIGNED NOT NULL,
+    allocated_amount DECIMAL(15,2) NOT NULL CHECK (allocated_amount > 0),
+    CONSTRAINT fk_spa_payment FOREIGN KEY (supplier_payment_id) REFERENCES supplier_payments(id) ON DELETE CASCADE,
+    CONSTRAINT fk_spa_receipt FOREIGN KEY (purchase_receipt_id) REFERENCES purchase_receipts(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ============================================================================
+-- 6. PELANGGAN, PENJUALAN (POS), UP-PRICE PEMBORONG, & SURAT JALAN
+-- ============================================================================
+
+CREATE TABLE customers (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    code VARCHAR(20) NOT NULL UNIQUE,
+    name VARCHAR(150) NOT NULL,
+    phone VARCHAR(30) NULL,
+    address TEXT NULL,
+    tier ENUM('RETAIL', 'TUKANG', 'KONTRAKTOR') NOT NULL DEFAULT 'RETAIL',
+    credit_limit DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    current_ar_balance DECIMAL(15,2) NOT NULL DEFAULT 0.00 CHECK (current_ar_balance >= 0),     -- Total kasbon aktif
+    deposit_balance DECIMAL(15,2) NOT NULL DEFAULT 0.00 CHECK (deposit_balance >= 0),           -- Saldo titipan/retur
+    markup_payable_balance DECIMAL(15,2) NOT NULL DEFAULT 0.00 CHECK (markup_payable_balance >= 0), -- Hak up-price pemborong siap cair
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE sales_invoices (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    cashier_shift_id BIGINT UNSIGNED NULL,
+    invoice_number VARCHAR(50) NOT NULL UNIQUE,
+    daily_queue_no INT UNSIGNED NOT NULL DEFAULT 1,      -- Nomor antrean harian untuk gudang (#001, #002)
+    customer_id BIGINT UNSIGNED NULL,                    -- Pembeli / pemilik proyek (wajib jika kasbon/kirim bertahap)
+    contractor_id BIGINT UNSIGNED NULL,                  -- Pemborong/mandor yang menitip selisih harga (up-price)
+    invoice_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    due_date DATE NULL,
+    
+    -- Pemisahan omzet toko vs titipan selisih harga pemborong
+    store_subtotal DECIMAL(15,2) NOT NULL DEFAULT 0.00,          -- Murni hak omzet toko
+    contractor_markup_total DECIMAL(15,2) NOT NULL DEFAULT 0.00, -- Total titipan up-price pemborong
+    discount_amount DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    shipping_fee DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    grand_total DECIMAL(15,2) NOT NULL DEFAULT 0.00,             -- Total akhir yang tercetak di struk thermal
+    paid_amount DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    previous_ar_balance DECIMAL(15,2) NOT NULL DEFAULT 0.00,     -- Snapshot utang sebelumnya untuk footer struk
+    
+    status ENUM('HOLD', 'COMPLETED', 'VOID') NOT NULL DEFAULT 'COMPLETED',
+    payment_status ENUM('UNPAID', 'PARTIAL', 'PAID') NOT NULL DEFAULT 'PAID',
+    delivery_status ENUM('PENDING', 'PARTIAL', 'COMPLETED') NOT NULL DEFAULT 'COMPLETED',
+    
+    -- Kontrol cetak thermal
+    print_count INT UNSIGNED NOT NULL DEFAULT 0,
+    last_printed_at DATETIME NULL,
+    
+    notes TEXT NULL,
+    created_by BIGINT UNSIGNED NOT NULL,
+    approved_by BIGINT UNSIGNED NULL,                    -- Terisi jika di-approve PIN Owner
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_si_branch_date (branch_id, invoice_date),
+    INDEX idx_si_cust_status (customer_id, payment_status, delivery_status),
+    CONSTRAINT fk_si_branch FOREIGN KEY (branch_id) REFERENCES branches(id),
+    CONSTRAINT fk_si_shift FOREIGN KEY (cashier_shift_id) REFERENCES cashier_shifts(id),
+    CONSTRAINT fk_si_customer FOREIGN KEY (customer_id) REFERENCES customers(id),
+    CONSTRAINT fk_si_contractor FOREIGN KEY (contractor_id) REFERENCES customers(id),
+    CONSTRAINT fk_si_creator FOREIGN KEY (created_by) REFERENCES users(id),
+    CONSTRAINT fk_si_approver FOREIGN KEY (approved_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE sales_invoice_items (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    sales_invoice_id BIGINT UNSIGNED NOT NULL,
+    product_id BIGINT UNSIGNED NOT NULL,
+    product_uom_id BIGINT UNSIGNED NOT NULL,
+    offcut_id BIGINT UNSIGNED NULL,
+    qty DECIMAL(15,4) NOT NULL CHECK (qty > 0),
+    conversion_rate DECIMAL(15,4) NOT NULL,
+    base_qty DECIMAL(15,4) NOT NULL,                     -- Total hak barang pembeli dalam base_unit
+    delivered_base_qty DECIMAL(15,4) NOT NULL DEFAULT 0.0000,
+    
+    -- Rincian harga dasar toko vs up-price pemborong
+    store_unit_price DECIMAL(15,2) NOT NULL,             -- Harga jual asli toko (misal: 500)
+    contractor_markup_unit DECIMAL(15,2) NOT NULL DEFAULT 0.00, -- Selisih pemborong (misal: 200)
+    printed_unit_price DECIMAL(15,2) NOT NULL,           -- Harga tercetak di nota (misal: 700)
+    
+    discount_amount DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    store_subtotal DECIMAL(15,2) NOT NULL,               -- (qty * store_unit_price) - discount_amount
+    contractor_markup_subtotal DECIMAL(15,2) NOT NULL DEFAULT 0.00, -- qty * contractor_markup_unit
+    subtotal DECIMAL(15,2) NOT NULL,                     -- Total baris tercetak di nota
+    cost_snapshot DECIMAL(15,2) NOT NULL,                -- Snapshot HPP untuk laporan laba bersih Owner
+    CONSTRAINT fk_sii_invoice FOREIGN KEY (sales_invoice_id) REFERENCES sales_invoices(id) ON DELETE CASCADE,
+    CONSTRAINT fk_sii_product FOREIGN KEY (product_id) REFERENCES products(id),
+    CONSTRAINT fk_sii_uom FOREIGN KEY (product_uom_id) REFERENCES product_uoms(id),
+    CONSTRAINT fk_sii_offcut FOREIGN KEY (offcut_id) REFERENCES product_offcuts(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Mendukung pembayaran campuran (Split Payment: Tunai + Transfer + Potong Deposit)
+CREATE TABLE sales_payments (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    sales_invoice_id BIGINT UNSIGNED NOT NULL,
+    financial_account_id BIGINT UNSIGNED NULL,           -- NULL jika menggunakan DEPOSIT_USE
+    cashier_shift_id BIGINT UNSIGNED NULL,
+    payment_method ENUM('CASH', 'TRANSFER', 'QRIS', 'DEPOSIT_USE') NOT NULL DEFAULT 'CASH',
+    amount DECIMAL(15,2) NOT NULL CHECK (amount > 0),
+    reference_no VARCHAR(100) NULL,
+    paid_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_by BIGINT UNSIGNED NOT NULL,
+    CONSTRAINT fk_spay_invoice FOREIGN KEY (sales_invoice_id) REFERENCES sales_invoices(id) ON DELETE CASCADE,
+    CONSTRAINT fk_spay_account FOREIGN KEY (financial_account_id) REFERENCES financial_accounts(id),
+    CONSTRAINT fk_spay_shift FOREIGN KEY (cashier_shift_id) REFERENCES cashier_shifts(id),
+    CONSTRAINT fk_spay_user FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Surat Jalan (Pengiriman langsung maupun pengiriman bertahap barang titip)
+CREATE TABLE delivery_orders (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    do_number VARCHAR(50) NOT NULL UNIQUE,
+    sales_invoice_id BIGINT UNSIGNED NOT NULL,
+    warehouse_id BIGINT UNSIGNED NOT NULL,
+    delivery_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    driver_id BIGINT UNSIGNED NULL,
+    vehicle_plate VARCHAR(20) NULL,
+    shipping_address TEXT NULL,
+    recipient_name VARCHAR(100) NULL,                    -- Nama penerima tanda tangan di proyek
+    status ENUM('DRAFT', 'SHIPPED', 'DELIVERED', 'CANCELLED') NOT NULL DEFAULT 'SHIPPED',
+    print_count INT UNSIGNED NOT NULL DEFAULT 0,
+    notes TEXT NULL,
+    created_by BIGINT UNSIGNED NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_do_branch FOREIGN KEY (branch_id) REFERENCES branches(id),
+    CONSTRAINT fk_do_invoice FOREIGN KEY (sales_invoice_id) REFERENCES sales_invoices(id),
+    CONSTRAINT fk_do_warehouse FOREIGN KEY (warehouse_id) REFERENCES warehouses(id),
+    CONSTRAINT fk_do_driver FOREIGN KEY (driver_id) REFERENCES users(id),
+    CONSTRAINT fk_do_user FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE delivery_order_items (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    delivery_order_id BIGINT UNSIGNED NOT NULL,
+    sales_invoice_item_id BIGINT UNSIGNED NOT NULL,
+    product_id BIGINT UNSIGNED NOT NULL,
+    product_uom_id BIGINT UNSIGNED NOT NULL,
+    qty DECIMAL(15,4) NOT NULL CHECK (qty > 0),
+    base_qty DECIMAL(15,4) NOT NULL CHECK (base_qty > 0),
+    CONSTRAINT fk_doi_do FOREIGN KEY (delivery_order_id) REFERENCES delivery_orders(id) ON DELETE CASCADE,
+    CONSTRAINT fk_doi_sii FOREIGN KEY (sales_invoice_item_id) REFERENCES sales_invoice_items(id),
+    CONSTRAINT fk_doi_product FOREIGN KEY (product_id) REFERENCES products(id),
+    CONSTRAINT fk_doi_uom FOREIGN KEY (product_uom_id) REFERENCES product_uoms(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ============================================================================
+-- 7. PELUNASAN KASBON, PENCAIRAN UP-PRICE PEMBORONG, & RETUR PROYEK
+-- ============================================================================
+
+CREATE TABLE ar_payments (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    payment_number VARCHAR(50) NOT NULL UNIQUE,
+    customer_id BIGINT UNSIGNED NOT NULL,
+    financial_account_id BIGINT UNSIGNED NULL,
+    cashier_shift_id BIGINT UNSIGNED NULL,
+    payment_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    amount DECIMAL(15,2) NOT NULL CHECK (amount > 0),
+    payment_method ENUM('CASH', 'TRANSFER', 'GIRO', 'DEPOSIT_USE') NOT NULL DEFAULT 'CASH',
+    reference_no VARCHAR(100) NULL,
+    notes TEXT NULL,
+    created_by BIGINT UNSIGNED NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_arp_branch FOREIGN KEY (branch_id) REFERENCES branches(id),
+    CONSTRAINT fk_arp_customer FOREIGN KEY (customer_id) REFERENCES customers(id),
+    CONSTRAINT fk_arp_account FOREIGN KEY (financial_account_id) REFERENCES financial_accounts(id),
+    CONSTRAINT fk_arp_shift FOREIGN KEY (cashier_shift_id) REFERENCES cashier_shifts(id),
+    CONSTRAINT fk_arp_user FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE ar_payment_allocations (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    ar_payment_id BIGINT UNSIGNED NOT NULL,
+    sales_invoice_id BIGINT UNSIGNED NOT NULL,
+    allocated_amount DECIMAL(15,2) NOT NULL CHECK (allocated_amount > 0),
+    CONSTRAINT fk_arpa_payment FOREIGN KEY (ar_payment_id) REFERENCES ar_payments(id) ON DELETE CASCADE,
+    CONSTRAINT fk_arpa_invoice FOREIGN KEY (sales_invoice_id) REFERENCES sales_invoices(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Pencairan uang selisih harga (up-price) kepada pemborong/mandor
+CREATE TABLE contractor_markup_payouts (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    payout_number VARCHAR(50) NOT NULL UNIQUE,
+    contractor_id BIGINT UNSIGNED NOT NULL,
+    financial_account_id BIGINT UNSIGNED NOT NULL,       -- Laci kasir atau rekening cabang sumber pencairan
+    cashier_shift_id BIGINT UNSIGNED NULL,
+    payout_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    amount DECIMAL(15,2) NOT NULL CHECK (amount > 0),
+    payment_method ENUM('CASH', 'TRANSFER') NOT NULL DEFAULT 'CASH',
+    notes TEXT NULL,
+    created_by BIGINT UNSIGNED NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_cmp_branch FOREIGN KEY (branch_id) REFERENCES branches(id),
+    CONSTRAINT fk_cmp_contractor FOREIGN KEY (contractor_id) REFERENCES customers(id),
+    CONSTRAINT fk_cmp_account FOREIGN KEY (financial_account_id) REFERENCES financial_accounts(id),
+    CONSTRAINT fk_cmp_shift FOREIGN KEY (cashier_shift_id) REFERENCES cashier_shifts(id),
+    CONSTRAINT fk_cmp_user FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE sales_returns (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    return_number VARCHAR(50) NOT NULL UNIQUE,
+    sales_invoice_id BIGINT UNSIGNED NOT NULL,
+    customer_id BIGINT UNSIGNED NULL,
+    warehouse_id BIGINT UNSIGNED NOT NULL,               -- Gudang tujuan penerimaan barang retur
+    financial_account_id BIGINT UNSIGNED NULL,           -- Terisi jika settlement_type = CASH_REFUND
+    return_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    store_refund_amount DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    contractor_markup_deduction DECIMAL(15,2) NOT NULL DEFAULT 0.00, -- Potongan otomatis jatah up-price pemborong
+    total_refund_amount DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    settlement_type ENUM('DEDUCT_AR', 'CASH_REFUND', 'ADD_DEPOSIT') NOT NULL DEFAULT 'DEDUCT_AR',
+    notes TEXT NULL,
+    created_by BIGINT UNSIGNED NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_sr_branch FOREIGN KEY (branch_id) REFERENCES branches(id),
+    CONSTRAINT fk_sr_invoice FOREIGN KEY (sales_invoice_id) REFERENCES sales_invoices(id),
+    CONSTRAINT fk_sr_customer FOREIGN KEY (customer_id) REFERENCES customers(id),
+    CONSTRAINT fk_sr_warehouse FOREIGN KEY (warehouse_id) REFERENCES warehouses(id),
+    CONSTRAINT fk_sr_account FOREIGN KEY (financial_account_id) REFERENCES financial_accounts(id),
+    CONSTRAINT fk_sr_user FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE sales_return_items (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    sales_return_id BIGINT UNSIGNED NOT NULL,
+    sales_invoice_item_id BIGINT UNSIGNED NOT NULL,
+    product_id BIGINT UNSIGNED NOT NULL,
+    base_qty DECIMAL(15,4) NOT NULL CHECK (base_qty > 0),
+    store_refund_unit_base DECIMAL(15,2) NOT NULL,
+    markup_deduct_unit_base DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+    subtotal DECIMAL(15,2) NOT NULL,
+    `condition` ENUM('GOOD', 'DAMAGED') NOT NULL DEFAULT 'GOOD', -- GOOD = otomatis menambah stok gudang kembali
+    CONSTRAINT fk_sri_return FOREIGN KEY (sales_return_id) REFERENCES sales_returns(id) ON DELETE CASCADE,
+    CONSTRAINT fk_sri_sii FOREIGN KEY (sales_invoice_item_id) REFERENCES sales_invoice_items(id),
+    CONSTRAINT fk_sri_product FOREIGN KEY (product_id) REFERENCES products(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ============================================================================
+-- 8. BUKU BESAR ARUS KAS TERPISAH PER CABANG (CASH LEDGER)
+-- ============================================================================
+
+CREATE TABLE cash_transactions (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    branch_id BIGINT UNSIGNED NOT NULL,
+    financial_account_id BIGINT UNSIGNED NOT NULL,
+    cashier_shift_id BIGINT UNSIGNED NULL,
+    transaction_type ENUM('IN', 'OUT') NOT NULL,
+    category ENUM(
+        'SALES_CASH',          -- Penjualan tunai / DP
+        'AR_PAYMENT',          -- Pelunasan / cicilan kasbon
+        'SUPPLIER_PAYMENT',    -- Pembayaran faktur supplier
+        'UNLOADING_EXPENSE',   -- Upah kuli bongkar barang datang
+        'CONTRACTOR_PAYOUT',   -- Pencairan up-price pemborong
+        'SALES_REFUND',        -- Pengembalian tunai retur
+        'OPERATIONAL_EXPENSE', -- Bensin armada, listrik, makan, dll.
+        'OWNER_DRAW_INJECT'    -- Setor modal / tarik profit oleh Owner
+    ) NOT NULL,
+    amount DECIMAL(15,2) NOT NULL CHECK (amount > 0),
+    balance_after DECIMAL(15,2) NOT NULL,
+    reference_type VARCHAR(50) NULL,                     -- Nama tabel sumber mutasi
+    reference_id BIGINT UNSIGNED NULL,
+    notes TEXT NULL,
+    created_by BIGINT UNSIGNED NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_ct_branch_acc (branch_id, financial_account_id, created_at),
+    CONSTRAINT fk_ct_branch FOREIGN KEY (branch_id) REFERENCES branches(id),
+    CONSTRAINT fk_ct_account FOREIGN KEY (financial_account_id) REFERENCES financial_accounts(id),
+    CONSTRAINT fk_ct_shift FOREIGN KEY (cashier_shift_id) REFERENCES cashier_shifts(id),
+    CONSTRAINT fk_ct_user FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+SET FOREIGN_KEY_CHECKS = 1;
